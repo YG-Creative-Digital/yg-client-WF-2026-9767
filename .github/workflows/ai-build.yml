@@ -7,7 +7,7 @@ on:
         description: 'Submission ref (e.g. WF-2026-4831)'
         required: true
       notify:
-        description: "Email the client when done ('false' = silent rebuild for internal review)"
+        description: "Email the client when done ('false' = silent rebuild for internal review, 'final' = the finished-site handoff email instead of the regular preview one)"
         required: false
         default: 'true'
 
@@ -49,7 +49,7 @@ jobs:
           fi
           # Expose business name as the page <title>
           BIZ=$(echo "$RESPONSE" | jq -r '.[0].business_name // empty')
-          if [ -n "$BIZ" ]; then echo "SITE_TITLE=$BIZ" >> "$GITHUB_ENV"; fi
+          if [ ${#BIZ} -ge 2 ]; then echo "SITE_TITLE=$BIZ" >> "$GITHUB_ENV"; fi
 
       - uses: actions/setup-node@v4
         with:
@@ -63,6 +63,35 @@ jobs:
           PROJECT="yg-client-$(echo "$REF" | tr '[:upper:]' '[:lower:]')"
           npx wrangler@3 pages project create "$PROJECT" --production-branch=main 2>/dev/null || true
           npx wrangler@3 pages deploy ./out --project-name="$PROJECT" --branch=main
+
+      # `wrangler pages deploy` returns when the upload is ACCEPTED, not when
+      # <project>.pages.dev actually serves it. On a first deploy the new
+      # subdomain (DNS + cert) can take a minute or two. Without this wait the
+      # client gets "your preview is ready", clicks straight away, and sees a
+      # 404 — i.e. a site that looks broken before it has finished going live.
+      # Deliberately BEFORE "Mark deployed": status=deployed also drives the
+      # post-submit confirmation screen (/api/preview-status), so that must not
+      # go green early either.
+      - name: Wait for preview URL to actually serve
+        run: |
+          PROJECT="yg-client-$(echo "$REF" | tr '[:upper:]' '[:lower:]')"
+          URL="https://${PROJECT}.pages.dev"
+          for i in $(seq 1 60); do   # up to 5 minutes
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$URL" || echo 000)
+            echo "attempt $i: $URL -> $CODE"
+            if [ "$CODE" = "200" ]; then
+              # One 200 means the hostname answers, not that every asset and
+              # edge location is warm. Nobody is harmed by the email arriving
+              # two minutes late; a client opening a half-live site is.
+              echo "First 200 after ~$((i * 5))s — holding 120s before we say it's ready"
+              sleep 120
+              exit 0
+            fi
+            sleep 5
+          done
+          # No email beats an email to a dead link — fail loudly instead.
+          echo "::error::$URL never returned 200 — not marking deployed, not emailing the client"
+          exit 1
 
       - name: Mark deployed in Supabase
         run: |
@@ -79,6 +108,7 @@ jobs:
         if: ${{ inputs.notify != 'false' }}
         env:
           PREVIEW_EMAIL_SECRET: ${{ secrets.PREVIEW_EMAIL_SECRET }}
+          NOTIFY_MODE: ${{ inputs.notify }}
         run: |
           if [ -z "$PREVIEW_EMAIL_SECRET" ]; then
             echo "::warning::PREVIEW_EMAIL_SECRET not set — client email skipped"
@@ -86,12 +116,17 @@ jobs:
           fi
           PROJECT="yg-client-$(echo "$REF" | tr '[:upper:]' '[:lower:]')"
           PREVIEW_URL="https://${PROJECT}.pages.dev"
-          echo "Sending preview notification for $REF → $PREVIEW_URL"
+          # notify='final' (the admin "Send Final Preview" action) routes to
+          # send-preview-email's final-handoff branch instead of the regular
+          # "preview ready" one — same callback, one extra field.
+          FINAL_FIELD=""
+          if [ "$NOTIFY_MODE" = "final" ]; then FINAL_FIELD=',"final":true'; fi
+          echo "Sending preview notification for $REF → $PREVIEW_URL (notify=$NOTIFY_MODE)"
           RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
             "https://wyrframeweb.netlify.app/api/send-preview-email" \
             -H "Content-Type: application/json" \
             -H "x-yg-secret: $PREVIEW_EMAIL_SECRET" \
-            -d "{\"ref\":\"$REF\",\"previewUrl\":\"$PREVIEW_URL\"}")
+            -d "{\"ref\":\"$REF\",\"previewUrl\":\"$PREVIEW_URL\"${FINAL_FIELD}}")
           HTTP_CODE=$(echo "$RESPONSE" | tail -1)
           BODY=$(echo "$RESPONSE" | head -n -1)
           echo "Response body: $BODY"
